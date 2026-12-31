@@ -14,41 +14,56 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
-// Record sequences below were captured from Claude Code 2.1.354.
+// Record sequences below were captured from Claude Code 2.1.358. Times are
+// seconds; the running turn's init was read at 1.
 func TestSteeredStates(t *testing.T) {
-	base := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	base := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	stamp := func(sec float64) string {
+		return base.Add(time.Duration(sec * float64(time.Second))).Format("2006-01-02T15:04:05.000Z")
+	}
 	op := func(sec float64, operation, content string) string {
-		ts := base.Add(time.Duration(sec * float64(time.Second))).Format("2006-01-02T15:04:05.000Z")
 		if content != "" {
 			content = fmt.Sprintf(`,"content":%q`, content)
 		}
-		return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q%s}`+"\n", operation, ts, content)
+		return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q%s}`+"\n", operation, stamp(sec), content)
 	}
-	first := op(0, "enqueue", "hello") + op(0, "dequeue", "")
-	since, result := base.Add(3*time.Second), base.Add(10*time.Second)
+	user := func(sec float64, text string) string {
+		return fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":%q}}`+"\n", stamp(sec), text)
+	}
+	parts := func(sec float64, text string) string {
+		return fmt.Sprintf(`{"type":"user","timestamp":%q,"message":{"role":"user","content":[{"type":"image"},{"type":"text","text":%q}]}}`+"\n", stamp(sec), text)
+	}
+	const note, saved = "<task-notification>\nb and c are done", "\n\n(Images also saved locally: x)"
 	two := []*steeredInput{{text: "b"}, {text: "c"}}
 	image := []*steeredInput{{text: "b", attachments: true}}
+	unseen, queued, read := steeredUnseen, steeredQueued, steeredRead
 	for _, tc := range []struct {
 		name string
 		log  string
 		sent []*steeredInput
 		want []steeredState
+		next bool
 	}{
-		{"read by the turn", first + op(3, "enqueue", "b") + op(4, "enqueue", "c") + op(8, "remove", "b") + op(8, "remove", "c"), two, []steeredState{steeredRead, steeredRead}},
-		{"opens the next turn", first + op(3, "enqueue", "b") + op(4, "enqueue", "c") + op(10, "dequeue", "") + op(10, "dequeue", ""), two, []steeredState{steeredStarted, steeredStarted}},
-		{"one read, one late", first + op(3, "enqueue", "b") + op(5, "remove", "b") + op(9, "enqueue", "c") + op(10, "dequeue", ""), two, []steeredState{steeredRead, steeredStarted}},
-		{"not settled yet", first + op(3, "enqueue", "b") + op(4, "enqueue", "c"), two, []steeredState{steeredQueued, steeredQueued}},
-		{"merged into the first prompt while booting", op(3.5, "enqueue", "hello") + op(3.5, "enqueue", "b") + op(3.5, "enqueue", "c") + op(3.6, "dequeue", "") + op(3.6, "dequeue", "") + op(3.6, "dequeue", ""), two, []steeredState{steeredRead, steeredRead}},
-		{"image opens the next turn", first + op(3, "enqueue", "") + op(10, "dequeue", ""), image, []steeredState{steeredStarted}},
-		{"image read by the turn", first + op(3, "enqueue", "") + op(5, "remove", "b\n\n(Images also saved locally: x)"), image, []steeredState{steeredRead}},
-		{"task notification is not ours", first + op(3, "enqueue", "b") + op(5, "remove", "b") + op(9, "enqueue", "<task-notification>") + op(10, "dequeue", ""), two[:1], []steeredState{steeredRead}},
+		{"no record", "", two, []steeredState{unseen, unseen}, false},
+		{"read by the turn", op(3, "enqueue", "b") + op(4, "enqueue", "c") + op(8, "remove", "b") + op(8, "remove", "c"), two, []steeredState{read, read}, false},
+		{"still queued", op(3, "enqueue", "b") + op(4, "enqueue", "c"), two, []steeredState{queued, queued}, false},
+		{"opens the next turn", op(3, "enqueue", "b") + op(10, "dequeue", "") + user(10.01, "b"), two[:1], []steeredState{queued}, true},
+		{"one read, one late", op(3, "enqueue", "b") + op(5, "remove", "b") + op(9, "enqueue", "c") + op(10, "dequeue", "") + user(10.01, "c"), two, []steeredState{read, queued}, true},
+		{"opened this turn", op(0.5, "enqueue", "b") + op(0.8, "dequeue", "") + user(0.9, "b"), two[:1], []steeredState{read}, false},
+		{"merged into one", op(0.5, "enqueue", "hello") + op(0.5, "enqueue", "b") + op(0.5, "enqueue", "c") + op(0.6, "dequeue", "") + user(0.9, "hello\nb\nc"), two, []steeredState{read, read}, false},
+		{"a notification goes first", op(3, "enqueue", "b") + op(10, "dequeue", "") + user(10.01, note), two[:1], []steeredState{queued}, true},
+		{"the notification's turn is running", op(0.2, "enqueue", "b") + op(0.8, "dequeue", "") + user(0.9, note), two[:1], []steeredState{queued}, false},
+		{"image opens the next turn", op(3, "enqueue", "") + op(10, "dequeue", "") + parts(10.01, "b"+saved), image, []steeredState{queued}, true},
+		{"image opened this turn", op(0.5, "enqueue", "") + op(0.8, "dequeue", "") + parts(0.9, "b"+saved), image, []steeredState{read}, false},
+		{"image read by the turn", op(3, "enqueue", "") + op(5, "remove", "b"+saved), image, []steeredState{read}, false},
 	} {
 		path := filepath.Join(t.TempDir(), "s.jsonl")
 		if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := steeredStates(path, 0, since, result, tc.sent); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: states=%v, want %v", tc.name, got, tc.want)
+		got, next := steeredStates(path, 0, base, base.Add(time.Second), tc.sent)
+		if !slices.Equal(got, tc.want) || next != tc.next {
+			t.Errorf("%s: states=%v next=%v, want %v %v", tc.name, got, next, tc.want, tc.next)
 		}
 	}
 }
@@ -84,15 +99,36 @@ func newSteerHarness(t *testing.T) *steerHarness {
 	}
 	h.cs.alive.Store(true)
 	h.cs.turnActive.Store(true)
+	h.init()
 	return h
+}
+
+// init is the CLI reporting that a turn has begun.
+func (h *steerHarness) init() {
+	h.cs.steerMu.Lock()
+	h.cs.turnInitAt = time.Now()
+	h.cs.steerMu.Unlock()
+	time.Sleep(2 * time.Millisecond) // records are stamped in milliseconds
+}
+
+// opens is the CLI taking text from its queue to start a turn with it.
+func (h *steerHarness) opens(text string) {
+	h.record("dequeue", "")
+	h.write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
 }
 
 func (h *steerHarness) record(operation, content string) {
 	h.t.Helper()
-	rec := map[string]any{"type": "queue-operation", "operation": operation, "timestamp": time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
+	rec := map[string]any{"type": "queue-operation", "operation": operation}
 	if content != "" {
 		rec["content"] = content
 	}
+	h.write(rec)
+}
+
+func (h *steerHarness) write(rec map[string]any) {
+	h.t.Helper()
+	rec["timestamp"] = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	b, _ := json.Marshal(rec)
 	f, err := os.OpenFile(h.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -139,18 +175,31 @@ func (h *steerHarness) result(text string) {
 	h.cs.handleResult(map[string]any{"type": "result", "subtype": "success", "result": text})
 }
 
-func (h *steerHarness) wantOnlyResult(content string) {
+// wantEvents checks everything the engine got: streamed text, then one result.
+func (h *steerHarness) wantEvents(content string, texts ...string) {
 	h.t.Helper()
-	select {
-	case evt := <-h.cs.events:
-		if evt.Type != core.EventResult || evt.Content != content || !evt.Done {
-			h.t.Fatalf("event = %+v, want result %q", evt, content)
+	var got []string
+	for len(h.cs.events) > 0 {
+		evt := <-h.cs.events
+		switch {
+		case evt.Type == core.EventText:
+			got = append(got, evt.Content)
+		case evt.Type != core.EventResult || !evt.Done || evt.Content != content || len(h.cs.events) != 0:
+			h.t.Fatalf("event = %+v (%d more), want a last result %q", evt, len(h.cs.events), content)
+		default:
+			if !slices.Equal(got, texts) {
+				h.t.Fatalf("texts = %q, want %q", got, texts)
+			}
+			return
 		}
-	default:
-		h.t.Fatal("no terminal event")
 	}
-	if len(h.cs.events) != 0 {
-		h.t.Fatalf("%d extra events", len(h.cs.events))
+	h.t.Fatal("no terminal event")
+}
+
+func (h *steerHarness) wantGoingOn() {
+	h.t.Helper()
+	if h.cs.foldedResult == nil || !h.cs.turnActive.Load() {
+		h.t.Fatal("the result ended the turn")
 	}
 }
 
@@ -159,7 +208,7 @@ func TestSendBusySteer_ReadByRunningTurn(t *testing.T) {
 	h.steer("also check b")
 	h.record("remove", "also check b")
 	h.result("a and b")
-	h.wantOnlyResult("a and b")
+	h.wantEvents("a and b")
 	if h.cs.turnActive.Load() {
 		t.Fatal("turn still active")
 	}
@@ -168,17 +217,97 @@ func TestSendBusySteer_ReadByRunningTurn(t *testing.T) {
 func TestSendBusySteer_LateMessageContinuesTheTurn(t *testing.T) {
 	h := newSteerHarness(t)
 	h.steer("also check b")
-	time.Sleep(2 * time.Millisecond)
 	go func() {
-		time.Sleep(100 * time.Millisecond) // the CLI dequeues after its result
-		h.record("dequeue", "")
+		time.Sleep(100 * time.Millisecond) // the CLI goes on after its result
+		h.opens("also check b")
 	}()
 	h.result("a is fine")
-	if n := len(h.cs.events); n != 0 || !h.cs.turnActive.Load() {
-		t.Fatalf("first result ended the turn: events=%d active=%v", n, h.cs.turnActive.Load())
-	}
+	h.wantGoingOn()
+	h.init()
 	h.result("b too")
-	h.wantOnlyResult("a is fine\n\nb too")
+	h.wantEvents("a is fine\n\nb too", "\n\n")
+	if h.cs.turnActive.Load() {
+		t.Fatal("turn still active")
+	}
+}
+
+// The result may be read long after the CLI went on, when a slow platform
+// holds up the event channel.
+func TestSendBusySteer_LateMessageWithASlowReader(t *testing.T) {
+	h := newSteerHarness(t)
+	h.steer("also check b")
+	h.opens("also check b")
+	time.Sleep(700 * time.Millisecond)
+	h.result("a is fine")
+	h.wantGoingOn()
+	h.init()
+	h.result("b too")
+	h.wantEvents("a is fine\n\nb too", "\n\n")
+}
+
+func TestSendBusySteer_NotificationAnsweredFirst(t *testing.T) {
+	h := newSteerHarness(t)
+	h.steer("also check b")
+	h.opens("<task-notification>also check b</task-notification>")
+	h.result("a is fine")
+	h.wantGoingOn()
+	h.init()
+	h.opens("also check b")
+	h.result("task done")
+	h.wantGoingOn()
+	h.init()
+	h.result("b too")
+	h.wantEvents("a is fine\n\ntask done\n\nb too", "\n\n", "\n\n")
+}
+
+func TestSendBusySteer_LateMessagesMergedIntoOneTurn(t *testing.T) {
+	h := newSteerHarness(t)
+	h.steer("also check b")
+	h.steer("and c")
+	h.opens("also check b\nand c")
+	h.result("a is fine")
+	h.wantGoingOn()
+	h.cs.handleAssistant(map[string]any{"message": map[string]any{"content": []any{map[string]any{"type": "thinking", "thinking": "hmm"}}}})
+	h.init()
+	h.result("b and c too")
+	h.wantEvents("a is fine\n\nb and c too", "\n\n") // and no thinking
+}
+
+func TestSendBusySteer_WaitsForTheTurnToBegin(t *testing.T) {
+	h := newSteerHarness(t)
+	h.cs.turnInitAt = time.Time{}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		if len(h.in) != 0 {
+			t.Error("written before the turn began")
+		}
+		h.init()
+	}()
+	h.steer("b")
+}
+
+// Without an init there will be no other result to wait for.
+func TestSendBusySteer_FollowUpEndsBeforeItBegins(t *testing.T) {
+	h := newSteerHarness(t)
+	h.steer("also check b")
+	h.opens("also check b")
+	h.result("a is fine")
+	h.wantGoingOn()
+	h.result("")
+	h.wantEvents("a is fine", "\n\n")
+	if h.cs.turnActive.Load() {
+		t.Fatal("turn still active")
+	}
+}
+
+func TestSendBusySteer_LateMessageFails(t *testing.T) {
+	h := newSteerHarness(t)
+	h.steer("also check b")
+	h.opens("also check b")
+	h.result("a is fine")
+	h.init()
+	h.cs.handleResult(map[string]any{"type": "result", "subtype": "success", "is_error": true, "api_error": "usage_limit_reached"})
+	h.wantEvents("a is fine\n\n⚠️ quota exhausted", "\n\n", "⚠️ quota exhausted")
 }
 
 func TestSendBusySteer_StopAlsoCoversTheLateMessage(t *testing.T) {
@@ -187,7 +316,7 @@ func TestSendBusySteer_StopAlsoCoversTheLateMessage(t *testing.T) {
 	stopped := make(chan error, 1)
 	go func() { stopped <- h.cs.CancelTurn() }()
 	h.next()
-	h.record("dequeue", "")
+	h.opens("also check b")
 	interrupted := map[string]any{"type": "result", "subtype": "error_during_execution", "is_error": true}
 	h.cs.handleResult(interrupted)
 	h.next() // second interrupt, for the turn the CLI opened with the message
@@ -200,7 +329,7 @@ func TestSendBusySteer_StopAlsoCoversTheLateMessage(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	h.wantOnlyResult("")
+	h.wantEvents("")
 }
 
 func TestSendBusySteer_RejectedBeforeWriting(t *testing.T) {
@@ -211,6 +340,7 @@ func TestSendBusySteer_RejectedBeforeWriting(t *testing.T) {
 		"idle":          {"x", func(h *steerHarness) { h.cs.turnActive.Store(false) }},
 		"dead":          {"x", func(h *steerHarness) { h.cs.alive.Store(false) }},
 		"slash command": {"/compact", func(*steerHarness) {}},
+		"stopping":      {"x", func(h *steerHarness) { h.cs.beginCancelWait() }},
 		"no transcript": {"x", func(h *steerHarness) { h.cs.transcriptOverride = "" }},
 	} {
 		t.Run(name, func(t *testing.T) {

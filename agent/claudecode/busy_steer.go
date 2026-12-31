@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -24,25 +25,23 @@ const (
 	// busySteerSettleWait bounds how long the end of a turn waits for those
 	// records to say whether the turn read the message.
 	busySteerSettleWait = 3 * time.Second
-	busySteerPoll       = 50 * time.Millisecond
-	// busySteerResultSlack absorbs clock and pipe jitter between a queue record
-	// and the moment the turn's result event is read here.
-	busySteerResultSlack = 500 * time.Millisecond
+	// busySteerInitWait bounds how long a message waits for the turn to begin.
+	busySteerInitWait = 10 * time.Second
+	busySteerPoll     = 50 * time.Millisecond
 )
 
 // steeredInput is a user message written to stdin while a turn was running.
 type steeredInput struct {
 	text        string
-	attachments bool // the CLI records no content for multi-part messages
+	attachments bool // the CLI records no content when it queues multi-part messages
 }
 
 type steeredState int
 
 const (
-	steeredUnseen  steeredState = iota // no record yet
-	steeredQueued                      // in the CLI's queue
-	steeredRead                        // read by the running turn
-	steeredStarted                     // opened a turn of its own after the result
+	steeredUnseen steeredState = iota // no record yet
+	steeredQueued                     // in the CLI's queue, or opened a turn that has not reported init yet
+	steeredRead                       // read by the running turn
 )
 
 // SupportsBusySteer: stream-json input accepts user messages at any time.
@@ -69,15 +68,35 @@ func (cs *claudeSession) SendBusySteer(ctx context.Context, text, messageID stri
 		// CLI slash commands only run at the start of a turn.
 		return reject("slash commands cannot join a running turn")
 	}
+
+	// One message at a time from here to the write, so that they keep their
+	// order. Before init the turn cannot be told apart from the next one.
+	cs.steerSendMu.Lock()
+	unlockSend := sync.OnceFunc(cs.steerSendMu.Unlock)
+	defer unlockSend()
+	for deadline := time.Now().Add(busySteerInitWait); ; time.Sleep(busySteerPoll) {
+		cs.steerMu.Lock()
+		if !cs.turnActive.Load() {
+			cs.steerMu.Unlock()
+			return reject("no turn is running")
+		}
+		if !cs.turnInitAt.IsZero() {
+			break // keeps steerMu
+		}
+		cs.steerMu.Unlock()
+		if ctx.Err() != nil || !cs.alive.Load() || time.Now().After(deadline) {
+			return reject("the turn has not started")
+		}
+	}
 	path := cs.transcriptPath()
 	if path == "" {
+		cs.steerMu.Unlock()
 		return reject("no session transcript to confirm delivery")
 	}
-
-	cs.steerMu.Lock()
-	if !cs.turnActive.Load() {
+	if cs.cancelWaiting() {
+		// It would be stopped together with the turn.
 		cs.steerMu.Unlock()
-		return reject("no turn is running")
+		return reject("the turn is being stopped")
 	}
 	if len(cs.steered) == 0 {
 		cs.steerSince = time.Now()
@@ -86,13 +105,18 @@ func (cs *claudeSession) SendBusySteer(ctx context.Context, text, messageID stri
 			cs.steerOffset = st.Size()
 		}
 	}
-	input := &steeredInput{text: text, attachments: len(images)+len(files) > 0}
+	input := &steeredInput{text: strings.TrimSpace(text), attachments: len(images)+len(files) > 0}
+	if input.text == "" {
+		input.text = "Please analyze the attached" // what Send writes instead
+	}
 	cs.steered = append(cs.steered, input)
 	sent := append([]*steeredInput(nil), cs.steered...)
 	since, offset := cs.steerSince, cs.steerOffset
 	cs.steerMu.Unlock()
 
-	if err := cs.Send(text, messageID, images, files); err != nil {
+	err := cs.Send(text, messageID, images, files)
+	unlockSend()
+	if err != nil {
 		cs.steerMu.Lock()
 		for i, s := range cs.steered {
 			if s == input {
@@ -110,11 +134,8 @@ func (cs *claudeSession) SendBusySteer(ctx context.Context, text, messageID stri
 	tick := time.NewTicker(busySteerPoll)
 	defer tick.Stop()
 	for {
-		switch steeredStates(path, offset, since, cs.lastResult(), sent)[len(sent)-1] {
-		case steeredQueued, steeredRead:
+		if states, _ := steeredStates(path, offset, since, time.Time{}, sent); states[len(sent)-1] != steeredUnseen {
 			return core.SteerResult{Disposition: core.SteerQueued}, nil
-		case steeredStarted:
-			return core.SteerResult{Disposition: core.SteerStarted, ContinuesTurn: true}, nil
 		}
 		select {
 		case <-tick.C:
@@ -128,21 +149,16 @@ func (cs *claudeSession) SendBusySteer(ctx context.Context, text, messageID stri
 	}
 }
 
-func (cs *claudeSession) lastResult() time.Time {
-	if ns := cs.lastResultAt.Load(); ns > 0 {
-		return time.Unix(0, ns)
-	}
-	return time.Time{}
-}
-
-// endTurn is called when a turn's result is read. It reports whether the CLI is
-// already running another turn for a steered message; otherwise the turn is
-// marked as finished. No steered message can slip in between: SendBusySteer
-// registers under the same lock and only while turnActive is set.
+// endTurn is called when a turn's result is read. It reports whether the CLI
+// goes on with another turn that a steered message is waiting for; otherwise
+// the turn is marked as finished. No steered message can slip in between:
+// SendBusySteer registers under the same lock and only while turnActive is set.
 func (cs *claudeSession) endTurn() (followUp bool) {
-	resultAt := time.Now()
-	cs.lastResultAt.Store(resultAt.UnixNano())
-	var deadline <-chan time.Time
+	cs.steerMu.Lock()
+	initAt := cs.turnInitAt
+	cs.turnInitAt = time.Time{}
+	cs.steerMu.Unlock()
+	deadline := time.Now().Add(busySteerSettleWait)
 	for {
 		cs.steerMu.Lock()
 		sent, since, offset := append([]*steeredInput(nil), cs.steered...), cs.steerSince, cs.steerOffset
@@ -154,37 +170,30 @@ func (cs *claudeSession) endTurn() (followUp bool) {
 		cs.steerMu.Unlock()
 
 		var open []*steeredInput
-		settled := true
-		for i, st := range steeredStates(cs.transcriptPath(), offset, since, resultAt, sent) {
-			switch st {
-			case steeredStarted:
-				followUp = true
-			case steeredRead:
-			default:
+		seen := true
+		states, nextTurn := steeredStates(cs.transcriptPath(), offset, since, initAt, sent)
+		for i, st := range states {
+			if st != steeredRead {
 				open = append(open, sent[i])
-				settled = false
+				seen = seen && st == steeredQueued
 			}
 		}
-		if deadline == nil {
-			timer := time.NewTimer(busySteerSettleWait)
-			defer timer.Stop()
-			deadline = timer.C
-		}
-		expired := false
-		if !settled && !followUp {
-			select {
-			case <-time.After(busySteerPoll):
-				continue
-			case <-deadline:
-				expired = true
-				slog.Warn("claudeSession: steered message outcome unknown; treating the turn as finished",
-					"session_id", cs.CurrentSessionID(), "open", len(open))
-			case <-cs.ctx.Done():
-				expired = true
-			}
-		}
-		if expired {
+		switch {
+		case initAt.IsZero():
+			// The turn failed before it began, so there is nothing to tell the
+			// turns apart by. Waiting for another result could be forever.
 			open = nil
+		case len(open) == 0:
+		case seen && nextTurn:
+			followUp = true
+		case cs.ctx.Err() != nil || time.Now().After(deadline):
+			slog.Warn("claudeSession: steered message outcome unknown; treating the turn as finished",
+				"session_id", cs.CurrentSessionID(), "open", len(open))
+			open = nil
+			deadline = time.Now().Add(busySteerSettleWait) // for messages registered meanwhile
+		default:
+			time.Sleep(busySteerPoll)
+			continue
 		}
 		cs.steerMu.Lock()
 		// Messages registered meanwhile stay; the follow-up turn, or the next
@@ -198,14 +207,21 @@ func (cs *claudeSession) endTurn() (followUp bool) {
 }
 
 // mergeTurnEnd reports two consecutive turns as one: the text of both in order,
-// and the usage of both.
+// and the usage of both. If the second one failed, the first answer still
+// stands and the error is added to it.
 func mergeTurnEnd(first, last core.Event) core.Event {
-	if strings.TrimSpace(first.Content) != "" && last.Type == core.EventResult {
-		if strings.TrimSpace(last.Content) == "" {
-			last.Content = first.Content
-		} else {
-			last.Content = first.Content + "\n\n" + last.Content
-		}
+	text, more := strings.TrimSpace(first.Content), strings.TrimSpace(last.Content)
+	if last.Type == core.EventError && text != "" {
+		more = steeredTurnError(last)
+		first.InputTokens, first.OutputTokens = first.InputTokens+last.InputTokens, first.OutputTokens+last.OutputTokens
+		first.Content = first.Content + "\n\n" + more
+		return first
+	}
+	switch {
+	case text != "" && more != "":
+		last.Content = first.Content + "\n\n" + last.Content
+	case text != "":
+		last.Content = first.Content
 	}
 	last.InputTokens += first.InputTokens
 	last.OutputTokens += first.OutputTokens
@@ -214,49 +230,49 @@ func mergeTurnEnd(first, last core.Event) core.Event {
 	return last
 }
 
-// steeredStates replays the CLI's queue-operation records written since the
-// first steered message. "remove" means the running turn read the message;
-// "dequeue" after the result means it opened a new turn. A "dequeue" before the
-// result means it was merged into the prompt of the turn that just ended.
-func steeredStates(path string, offset int64, since, resultAt time.Time, sent []*steeredInput) []steeredState {
-	states := make([]steeredState, len(sent))
+func steeredTurnError(evt core.Event) string {
+	return fmt.Sprintf("⚠️ %v", evt.Error)
+}
+
+// steeredStates reads the CLI's records written since the first steered message.
+//
+// The CLI records "enqueue" when it gets a message. The running turn reading it
+// is recorded as "remove". Otherwise the message opens a turn of its own: the
+// CLI records "dequeue" and the user message, and only then reports init on
+// stdout. So a user message recorded before the running turn's init belongs to
+// that turn. nextTurn reports a "dequeue" after that init: the CLI has begun
+// another turn, for one of these messages or for something queued before them.
+func steeredStates(path string, offset int64, since, initAt time.Time, sent []*steeredInput) (states []steeredState, nextTurn bool) {
+	states = make([]steeredState, len(sent))
 	if path == "" {
-		return states
+		return states, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return states
+		return states, false
 	}
 	defer func() { _ = f.Close() }()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return states
+		return states, false
 	}
-
-	type entry struct {
-		content *string
-		sent    int // index in sent, or -1
-	}
-	var queue []entry
-	claim := func(content *string) int {
+	// set moves the first message in state from that matches to state to.
+	set := func(from, to steeredState, match func(*steeredInput) bool) bool {
 		for i, m := range sent {
-			if states[i] != steeredUnseen {
-				continue
-			}
-			if (content == nil && m.attachments) || (content != nil && !m.attachments && strings.TrimSpace(*content) == strings.TrimSpace(m.text)) {
-				states[i] = steeredQueued
-				return i
+			if states[i] == from && match(m) {
+				states[i] = to
+				return true
 			}
 		}
-		return -1
+		return false
 	}
 
 	r := bufio.NewReader(f)
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
-			return states // a partial last line is read on the next poll
+			return states, nextTurn // a partial last line is read on the next poll
 		}
-		if !strings.Contains(line, `"queue-operation"`) {
+		if !strings.Contains(line, `"queue-operation"`) && !strings.Contains(line, `"type":"user"`) {
 			continue
 		}
 		var rec struct {
@@ -264,49 +280,65 @@ func steeredStates(path string, offset int64, since, resultAt time.Time, sent []
 			Operation string    `json:"operation"`
 			Timestamp time.Time `json:"timestamp"`
 			Content   *string   `json:"content"`
+			Message   struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &rec) != nil || rec.Type != "queue-operation" {
+		// Records are stamped in milliseconds.
+		if json.Unmarshal([]byte(line), &rec) != nil || rec.Timestamp.Before(since.Truncate(time.Millisecond)) {
 			continue
 		}
-		switch rec.Operation {
-		case "enqueue":
-			e := entry{content: rec.Content, sent: -1}
-			// Records are stamped in milliseconds.
-			if !rec.Timestamp.Before(since.Truncate(time.Millisecond)) {
-				e.sent = claim(rec.Content)
-			}
-			queue = append(queue, e)
-		case "remove":
-			// A multi-part message is enqueued without content but removed with
-			// its text: without an exact match, take the first such entry.
-			at := -1
-			for i, q := range queue {
-				if q.content != nil && rec.Content != nil && *q.content == *rec.Content {
-					at = i
-					break
-				}
-				if q.content == nil && at < 0 {
-					at = i
-				}
-			}
-			if at >= 0 {
-				if i := queue[at].sent; i >= 0 {
-					states[i] = steeredRead
-				}
-				queue = append(queue[:at], queue[at+1:]...)
-			}
-		case "dequeue":
-			if len(queue) == 0 {
+		text := ""
+		if rec.Content != nil {
+			text = strings.TrimSpace(*rec.Content)
+		}
+		same := func(m *steeredInput) bool { return m.text == text }
+		within := func(m *steeredInput) bool { return strings.Contains(text, m.text) }
+		switch {
+		case rec.Type == "user":
+			text = userRecordText(rec.Message.Content)
+			if text == "" || strings.HasPrefix(text, "<task-notification>") || rec.Timestamp.After(initAt) {
 				continue
 			}
-			if i := queue[0].sent; i >= 0 {
-				if resultAt.IsZero() || resultAt.Before(since) || rec.Timestamp.Before(resultAt.Add(-busySteerResultSlack)) {
-					states[i] = steeredRead
-				} else {
-					states[i] = steeredStarted
+			// Messages that wait together are merged into one.
+			if !set(steeredQueued, steeredRead, same) {
+				for set(steeredQueued, steeredRead, within) {
 				}
 			}
-			queue = queue[1:]
+		case rec.Type != "queue-operation":
+		case rec.Operation == "enqueue":
+			set(steeredUnseen, steeredQueued, func(m *steeredInput) bool {
+				return rec.Content == nil && m.attachments || rec.Content != nil && !m.attachments && same(m)
+			})
+		case rec.Operation == "remove":
+			// A multi-part message is removed with the text of all its parts.
+			if !set(steeredQueued, steeredRead, same) {
+				set(steeredQueued, steeredRead, func(m *steeredInput) bool { return m.attachments && within(m) })
+			}
+		case rec.Operation == "dequeue":
+			nextTurn = nextTurn || rec.Timestamp.After(initAt)
 		}
 	}
+}
+
+// userRecordText returns what the user wrote, or "" for tool results.
+func userRecordText(content json.RawMessage) string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &parts) != nil {
+		return ""
+	}
+	var texts []string
+	for _, p := range parts {
+		if p.Type == "text" {
+			texts = append(texts, p.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(texts, "\n"))
 }

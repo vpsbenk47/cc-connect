@@ -126,12 +126,13 @@ type claudeSession struct {
 	// steerMu guards the messages sent while a turn was running whose fate
 	// (read by that turn, or opening the next one) is not settled yet. See
 	// SendBusySteer. foldedResult is only touched by the read loop.
+	steerSendMu  sync.Mutex // held while a steered message is written
 	steerMu      sync.Mutex
 	steered      []*steeredInput
 	steerSince   time.Time
 	steerOffset  int64
-	lastResultAt atomic.Int64 // when the last turn-ending result was read (unix ns)
-	foldedResult *core.Event  // result of a turn continued by a steered message
+	turnInitAt   time.Time   // when the running turn's init event was read
+	foldedResult *core.Event // result of a turn continued by a steered message
 
 	// cancelMu guards cancelWaiters. CancelTurn registers a waiter BEFORE
 	// writing the interrupt request, because the CLI can emit the terminating
@@ -786,7 +787,8 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 	if model, ok := raw["model"].(string); ok && model != "" {
 		cs.updateActiveModel(model)
 	}
-	if subtype, _ := raw["subtype"].(string); subtype == "model_refusal_fallback" {
+	subtype, _ := raw["subtype"].(string)
+	if subtype == "model_refusal_fallback" {
 		cs.handleRefusalFallback(raw)
 	}
 	// The CLI reports its actual working directory in the init event. Capture it
@@ -798,6 +800,11 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 	}
 	if sid, ok := raw["session_id"].(string); ok && sid != "" {
 		cs.sessionID.Store(sid)
+		if subtype == "init" {
+			cs.steerMu.Lock()
+			cs.turnInitAt = time.Now()
+			cs.steerMu.Unlock()
+		}
 		evt := core.Event{Type: core.EventText, SessionID: sid}
 		select {
 		case cs.events <- evt:
@@ -1198,7 +1205,9 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 				return
 			}
 		case "thinking":
-			if thinking, ok := item["thinking"].(string); ok && thinking != "" {
+			// The engine posts the text so far before it shows thinking, and
+			// posts it again with the final answer when the turn used no tool.
+			if thinking, ok := item["thinking"].(string); ok && thinking != "" && cs.foldedResult == nil {
 				evt := core.Event{Type: core.EventThinking, Content: thinking}
 				select {
 				case cs.events <- evt:
@@ -1511,11 +1520,18 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 
 		if first := cs.foldedResult; first != nil {
 			cs.foldedResult = nil
-			evt = mergeTurnEnd(*first, evt)
+			merged := mergeTurnEnd(*first, evt)
+			if evt.Type == core.EventError && merged.Type != core.EventError {
+				cs.emitText(steeredTurnError(evt))
+			}
+			evt = merged
 		}
 		if followUp {
 			slog.Info("claudeSession: a steered message continues the turn", "session_id", cs.CurrentSessionID())
 			cs.foldedResult = &evt
+			if strings.TrimSpace(content) != "" {
+				cs.emitText("\n\n") // the engine joins streamed text as it is
+			}
 			return
 		}
 	}
@@ -2065,6 +2081,13 @@ func (cs *claudeSession) endCancelWait(ch chan struct{}) {
 	cs.cancelMu.Lock()
 	delete(cs.cancelWaiters, ch)
 	cs.cancelMu.Unlock()
+}
+
+func (cs *claudeSession) emitText(text string) {
+	select {
+	case cs.events <- core.Event{Type: core.EventText, Content: text}:
+	case <-cs.ctx.Done():
+	}
 }
 
 func (cs *claudeSession) writeInterruptRequest(requestID string) error {
